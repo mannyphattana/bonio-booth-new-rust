@@ -130,9 +130,11 @@ pub async fn printer_setup_status(printer_name: String) -> Result<SetupStatus, S
         let driver = crate::printer::win32_default_devmode(&printer_name);
         #[cfg(not(target_os = "windows"))]
         let driver: Option<Vec<u8>> = None;
-        let auto_cut = driver
-            .as_deref()
-            .is_some_and(|dm| crate::dnp_devmode::cut(dm).is_some());
+        #[cfg(target_os = "windows")]
+        let driver_name = crate::printer::win32_driver_name(&printer_name);
+        #[cfg(not(target_os = "windows"))]
+        let driver_name: Option<String> = None;
+        let auto_cut = crate::printer::auto_cut_supported(driver_name.as_deref(), driver.as_deref());
 
         let _guard = FILE.lock();
         let setups = load();
