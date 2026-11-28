@@ -265,7 +265,7 @@ fn set_sheet(dm: &mut windows::Win32::Graphics::Gdi::DEVMODEW, paper_id: i16, pa
 /// 2. a DNP DS-RX1 driver — the cut is set in the driver's own DEVMODE block (dnp_devmode.rs);
 /// 3. v1's "{printer_name} (CUT)" queue for strips, if it exists;
 /// 4. the selected printer as it is.
-/// On a DS-RX1 the cut is set by the frame's kind on paths 1 and 2 alike.
+/// On a DS-RX1 the cut is set by the frame's kind on paths 1 and 2 alike; only path 1 changes the paper, orientation and fit.
 #[cfg(target_os = "windows")]
 fn win32_gdi_print(printer_name: &str, image_path: &str, frame_type: &str) -> Result<(), String> {
     use windows::Win32::Graphics::Gdi::*;
@@ -299,9 +299,11 @@ fn win32_gdi_print(printer_name: &str, image_path: &str, frame_type: &str) -> Re
     let is_dnp = default_dm
         .as_deref()
         .is_some_and(|dm| crate::dnp_devmode::cut(dm).is_some());
-    // Paths 1 and 2 also print on the whole 6x4 sheet whatever the stored preferences hold
-    // (ported from v2). Paths 3 and 4 print exactly as before.
-    let modern = setup.is_some() || is_dnp;
+    // Path 1 also prints on the whole 6x4 sheet whatever the stored preferences hold (ported
+    // from v2 c17d151): staff opted in by saving a setup, and check the result as they do.
+    // Paths 2-4 keep v1's paper pick, orientation and page fit, so the Paper Position every
+    // DS-RX1 booth was calibrated with still lines up; a DS-RX1 only gets its cut flag set.
+    let modern = setup.is_some();
 
     let actual_printer = if setup.is_some() {
         log::info!("[Printer] Path: saved '{}' Print Setup for '{}'", kind, printer_name);
@@ -417,9 +419,9 @@ fn win32_gdi_print(printer_name: &str, image_path: &str, frame_type: &str) -> Re
             }
         }
 
-        // 5. A device context. Paths 1 and 2: the sheet must have the picture's shape —
+        // 5. A device context. Path 1 (saved setup): the sheet must have the picture's shape —
         // portrait first, landscape when the driver's page comes out the other way round.
-        // Paths 3 and 4: the orientation follows the frame type, as before.
+        // Paths 2-4: the orientation follows the frame type, as before.
         let picture = (img.width(), img.height());
         let orientations: &[i16] = if modern {
             &[1, 2]
@@ -449,8 +451,8 @@ fn win32_gdi_print(printer_name: &str, image_path: &str, frame_type: &str) -> Re
             }
 
             // After the driver's merge, so nothing resets it: a DS-RX1 cuts by this frame's
-            // kind, whatever a Print Setup was saved with.
-            if modern && crate::dnp_devmode::set_cut(&mut merged, needs_cut) {
+            // kind, whatever a Print Setup was saved with (paths 1 and 2; a no-op elsewhere).
+            if crate::dnp_devmode::set_cut(&mut merged, needs_cut) {
                 log::info!("[Printer] DS-RX1 2-inch cut: {}", if needs_cut { "on" } else { "off" });
             }
 
@@ -539,8 +541,8 @@ fn win32_gdi_print(printer_name: &str, image_path: &str, frame_type: &str) -> Re
 
         SetStretchBltMode(hdc, HALFTONE);
 
-        // Fit image preserving aspect ratio, centered: on the whole sheet for paths 1 and 2
-        // (so Border does not shrink it), on the printable page for paths 3 and 4 (as before).
+        // Fit image preserving aspect ratio, centered: on the whole sheet for path 1
+        // (so Border does not shrink it), on the printable page for paths 2-4 (as before).
         let (dst_x, dst_y, dst_w, dst_h) = if modern {
             place_on_sheet(sheet, offset, (img_w, img_h))
         } else {
