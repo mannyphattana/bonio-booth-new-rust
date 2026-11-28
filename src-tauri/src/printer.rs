@@ -129,6 +129,49 @@ fn win32_printer_exists(printer_name: &str) -> bool {
     }
 }
 
+/// The name of the driver Windows uses for this printer queue (e.g. "DS-RX1"), whatever the
+/// queue itself is called.
+#[cfg(target_os = "windows")]
+pub fn win32_driver_name(printer_name: &str) -> Option<String> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Graphics::Printing::{ClosePrinter, GetPrinterW, OpenPrinterW};
+    use windows::core::PCWSTR;
+
+    let wide_name = to_wide(printer_name);
+    unsafe {
+        let mut handle = HANDLE::default();
+        OpenPrinterW(PCWSTR(wide_name.as_ptr()), &mut handle, None).ok()?;
+        let mut needed = 0u32;
+        let _ = GetPrinterW(handle, 2, None, &mut needed);
+        let mut buf = vec![0u8; needed as usize];
+        let ok = needed > 0 && GetPrinterW(handle, 2, Some(&mut buf), &mut needed).is_ok();
+        let _ = ClosePrinter(handle);
+        if !ok {
+            return None;
+        }
+        // PRINTER_INFO_2W starts with pServerName, pPrinterName, pShareName, pPortName,
+        // pDriverName: five wide-string pointers (the struct itself needs crate features this
+        // app does not enable).
+        let fields = buf.as_ptr() as *const *const u16;
+        let driver = *fields.add(4);
+        if driver.is_null() {
+            return None;
+        }
+        PCWSTR(driver).to_string().ok()
+    }
+}
+
+/// Whether the app may set the 2-inch cut in this printer's driver block itself.
+///
+/// Only for the DNP DS-RX1 driver, the one its block layout (dnp_devmode.rs) was read from.
+/// That driver is built on Citizen's CSJ libraries, as other DNP / Citizen photo printers'
+/// (the QW410 among them) may be, so a block that merely looks the same is not enough: the cut
+/// could sit elsewhere in it. Every other printer cuts through a Print Setup or a "(CUT)" queue.
+pub fn auto_cut_supported(driver_name: Option<&str>, devmode: Option<&[u8]>) -> bool {
+    let is_ds_rx1 = driver_name.is_some_and(|d| d.to_uppercase().contains("DS-RX1"));
+    is_ds_rx1 && devmode.is_some_and(|dm| crate::dnp_devmode::cut(dm).is_some())
+}
+
 /// The printer driver's default DEVMODE (public and private parts), as a print would start from.
 #[cfg(target_os = "windows")]
 pub fn win32_default_devmode(printer_name: &str) -> Option<Vec<u8>> {
@@ -296,9 +339,14 @@ fn win32_gdi_print(printer_name: &str, image_path: &str, frame_type: &str) -> Re
             }
         }
     });
-    let is_dnp = default_dm
-        .as_deref()
-        .is_some_and(|dm| crate::dnp_devmode::cut(dm).is_some());
+    let driver_name = win32_driver_name(printer_name);
+    let is_dnp = auto_cut_supported(driver_name.as_deref(), default_dm.as_deref());
+    if !is_dnp && default_dm.as_deref().is_some_and(|dm| crate::dnp_devmode::cut(dm).is_some()) {
+        log::warn!(
+            "[Printer] '{}' (driver '{}') has a DNP-style settings block but is not a DS-RX1: the app leaves its cut alone",
+            printer_name, driver_name.as_deref().unwrap_or("?")
+        );
+    }
     // Path 1 also prints on the whole 6x4 sheet whatever the stored preferences hold (ported
     // from v2 c17d151): staff opted in by saving a setup, and check the result as they do.
     // Paths 2-4 keep v1's paper pick, orientation and page fit, so the Paper Position every
@@ -452,7 +500,7 @@ fn win32_gdi_print(printer_name: &str, image_path: &str, frame_type: &str) -> Re
 
             // After the driver's merge, so nothing resets it: a DS-RX1 cuts by this frame's
             // kind, whatever a Print Setup was saved with (paths 1 and 2; a no-op elsewhere).
-            if crate::dnp_devmode::set_cut(&mut merged, needs_cut) {
+            if is_dnp && crate::dnp_devmode::set_cut(&mut merged, needs_cut) {
                 log::info!("[Printer] DS-RX1 2-inch cut: {}", if needs_cut { "on" } else { "off" });
             }
 
@@ -1296,5 +1344,32 @@ pub async fn get_printer_paper_sizes(printer_name: String) -> Result<Vec<String>
     {
         let _ = printer_name;
         Ok(vec!["Paper size query not supported on this platform".to_string()])
+    }
+}
+
+#[cfg(test)]
+mod auto_cut_tests {
+    use super::auto_cut_supported;
+
+    /// A DEVMODE with a DS-RX1-style "TFSM" block (see dnp_devmode.rs).
+    fn devmode_with_block() -> Vec<u8> {
+        let public = 0xDCusize;
+        let mut dm = vec![0u8; public];
+        dm[0x44..0x46].copy_from_slice(&(public as u16).to_le_bytes());
+        dm[0x46..0x48].copy_from_slice(&(0x7Cu16).to_le_bytes());
+        let mut block = vec![0u8; 0x7C];
+        block[..4].copy_from_slice(&0x7Cu32.to_le_bytes());
+        block[4..8].copy_from_slice(b"TFSM");
+        dm.extend(block);
+        dm
+    }
+
+    #[test]
+    fn only_the_ds_rx1_driver_gets_auto_cut() {
+        let dm = devmode_with_block();
+        assert!(auto_cut_supported(Some("DS-RX1"), Some(&dm)));
+        assert!(!auto_cut_supported(Some("DNP QW410"), Some(&dm)), "a look-alike block is not enough");
+        assert!(!auto_cut_supported(None, Some(&dm)));
+        assert!(!auto_cut_supported(Some("DS-RX1"), Some(&[0u8; 0xDC])));
     }
 }
