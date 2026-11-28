@@ -1,10 +1,12 @@
 mod api;
 mod canon;
+mod dnp_devmode;
 #[cfg(target_os = "windows")]
 mod edsdk_sys;
 mod encoder;
 mod image_processing;
 mod lut;
+mod print_setup;
 mod printer;
 mod recovery;
 mod shutdown;
@@ -656,6 +658,9 @@ pub fn run() {
             printer::list_dslr_cameras,
             printer::reduce_paper_level,
             printer::get_printer_paper_sizes,
+            print_setup::printer_setup_status,
+            print_setup::printer_setup_open,
+            print_setup::printer_setup_clear,
             // Video
             video::check_ffmpeg_available,
             video::ensure_ffmpeg,
