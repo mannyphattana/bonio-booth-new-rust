@@ -5,6 +5,7 @@ import type { ThemeData, MachineData } from "../App";
 import PaymentOptionIcon from "./PaymentOptionIcon";
 import PaymentMethodCard from "./PaymentMethodCard";
 import PaymentQrImage from "./PaymentQrImage";
+import { usePaymentPush } from "../hooks/usePaymentPush";
 import {
   PAYMENT_OPTION_COPY,
   getEnabledPaymentOptions,
@@ -15,7 +16,8 @@ const CTX = "[PrintAgainModal]";
 
 /** อายุของ modal ทั้งหมด (วินาที) — ครบแล้วยังไม่จ่าย จะปิด modal เอง */
 const MODAL_LIFETIME_SEC = 300; // 5 นาที
-const POLL_INTERVAL_MS = 3000;
+// Fallback only: a payment-updated push from the backend triggers a check at once (usePaymentPush).
+const POLL_INTERVAL_MS = 5000;
 
 type Step = "confirm" | "select" | "coupon" | "qr" | "success";
 
@@ -228,10 +230,13 @@ export default function PrintAgainModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [couponLoading, couponCode, currentPrice, quantity, originalTransactionId, finishPaid]);
 
-  // ---- Poll สถานะ QR ----
+  // ---- Poll สถานะ QR (และเช็คทันทีเมื่อ backend push ว่าจ่ายแล้ว) ----
+  const checkNowRef = useRef<() => void>(() => {});
+  usePaymentPush(step === "qr" ? referenceId : "", () => checkNowRef.current());
+
   useEffect(() => {
     if (step !== "qr" || !referenceId) return;
-    const poll = setInterval(async () => {
+    const check = async () => {
       if (isCheckingRef.current || paidRef.current) return;
       isCheckingRef.current = true;
       try {
@@ -265,8 +270,13 @@ export default function PrintAgainModal({
       } finally {
         isCheckingRef.current = false;
       }
-    }, POLL_INTERVAL_MS);
-    return () => clearInterval(poll);
+    };
+    const poll = setInterval(check, POLL_INTERVAL_MS);
+    checkNowRef.current = () => void check();
+    return () => {
+      clearInterval(poll);
+      checkNowRef.current = () => {};
+    };
   }, [step, referenceId, reprintTxId, finishPaid]);
 
   const formatTime = (sec: number) =>
