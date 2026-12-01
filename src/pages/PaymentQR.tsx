@@ -12,6 +12,7 @@ import {
   type PaymentOption,
 } from "../config/paymentOptions";
 import PaymentQrImage from "../components/PaymentQrImage";
+import { usePaymentPush } from "../hooks/usePaymentPush";
 
 const CTX = "[PaymentQR]";
 
@@ -30,7 +31,9 @@ interface Props {
   onBeforeClose?: () => void;
 }
 
-const POLL_INTERVAL = 3000; // 3 seconds
+// Fallback only: the backend pushes payment-updated over SSE the moment Ksher confirms
+// (usePaymentPush), and that triggers a check straight away.
+const POLL_INTERVAL = 5000; // 5 seconds
 
 /**
  * How long the screen waits, in seconds.
@@ -182,6 +185,8 @@ export default function PaymentQR({ theme, onFormatReset, onBeforeClose }: Props
       isCheckingRef.current = false;
     }
   }, [referenceId, paymentTransactionId, status, navigate, state]);
+
+  usePaymentPush(status === "PENDING" ? referenceId : "", () => void checkStatus());
 
   useEffect(() => {
     createPayment();

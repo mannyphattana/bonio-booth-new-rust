@@ -129,9 +129,186 @@ fn win32_printer_exists(printer_name: &str) -> bool {
     }
 }
 
+/// The name of the driver Windows uses for this printer queue (e.g. "DS-RX1"), whatever the
+/// queue itself is called.
+#[cfg(target_os = "windows")]
+pub fn win32_driver_name(printer_name: &str) -> Option<String> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Graphics::Printing::{ClosePrinter, GetPrinterW, OpenPrinterW};
+    use windows::core::PCWSTR;
+
+    let wide_name = to_wide(printer_name);
+    unsafe {
+        let mut handle = HANDLE::default();
+        OpenPrinterW(PCWSTR(wide_name.as_ptr()), &mut handle, None).ok()?;
+        let mut needed = 0u32;
+        let _ = GetPrinterW(handle, 2, None, &mut needed);
+        let mut buf = vec![0u8; needed as usize];
+        let ok = needed > 0 && GetPrinterW(handle, 2, Some(&mut buf), &mut needed).is_ok();
+        let _ = ClosePrinter(handle);
+        if !ok {
+            return None;
+        }
+        // PRINTER_INFO_2W starts with pServerName, pPrinterName, pShareName, pPortName,
+        // pDriverName: five wide-string pointers (the struct itself needs crate features this
+        // app does not enable).
+        let fields = buf.as_ptr() as *const *const u16;
+        let driver = *fields.add(4);
+        if driver.is_null() {
+            return None;
+        }
+        PCWSTR(driver).to_string().ok()
+    }
+}
+
+/// Whether the app may set the 2-inch cut in this printer's driver block itself.
+///
+/// Only for the DNP DS-RX1 driver, the one its block layout (dnp_devmode.rs) was read from.
+/// That driver is built on Citizen's CSJ libraries, as other DNP / Citizen photo printers'
+/// (the QW410 among them) may be, so a block that merely looks the same is not enough: the cut
+/// could sit elsewhere in it. Every other printer cuts through a Print Setup or a "(CUT)" queue.
+pub fn auto_cut_supported(driver_name: Option<&str>, devmode: Option<&[u8]>) -> bool {
+    let is_ds_rx1 = driver_name.is_some_and(|d| d.to_uppercase().contains("DS-RX1"));
+    is_ds_rx1 && devmode.is_some_and(|dm| crate::dnp_devmode::cut(dm).is_some())
+}
+
+/// The printer driver's default DEVMODE (public and private parts), as a print would start from.
+#[cfg(target_os = "windows")]
+pub fn win32_default_devmode(printer_name: &str) -> Option<Vec<u8>> {
+    use windows::Win32::Foundation::{HANDLE, HWND};
+    use windows::Win32::Graphics::Gdi::DEVMODEW;
+    use windows::Win32::Graphics::Printing::{ClosePrinter, DocumentPropertiesW, OpenPrinterW};
+    use windows::core::PCWSTR;
+
+    let wide_name = to_wide(printer_name);
+    unsafe {
+        let mut handle = HANDLE::default();
+        OpenPrinterW(PCWSTR(wide_name.as_ptr()), &mut handle, None).ok()?;
+        let size = DocumentPropertiesW(HWND::default(), handle, PCWSTR(wide_name.as_ptr()), None, None, 0);
+        let mut buf = vec![0u8; size.max(0) as usize];
+        let res = if size > 0 {
+            DocumentPropertiesW(
+                HWND::default(), handle, PCWSTR(wide_name.as_ptr()),
+                Some(buf.as_mut_ptr() as *mut DEVMODEW), None, 2, // DM_OUT_BUFFER
+            )
+        } else {
+            -1
+        };
+        let _ = ClosePrinter(handle);
+        (res >= 0).then_some(buf)
+    }
+}
+
+/// v1's original way to cut: a second printer queue "{name} (CUT)" whose driver defaults cut
+/// the sheet. For strips, switch to it when it exists; for whole sheets, step back from a
+/// "(CUT)" queue to the base one. Used only when there is no Print Setup and the driver is not
+/// a DS-RX1 — exactly what every print did before Print Setups.
+#[cfg(target_os = "windows")]
+fn legacy_cut_queue(printer_name: &str, needs_cut: bool) -> String {
+    if needs_cut {
+        let upper = printer_name.to_uppercase();
+        if upper.contains("CUT") {
+            // Already a CUT driver name
+            log::info!("[Printer] Path: (CUT) queue — selected printer '{}' is already one", printer_name);
+            printer_name.to_string()
+        } else {
+            // Try common CUT driver naming patterns seen on customer machines:
+            // "DS-RX1 (CUT)", "DS-RX1 (Cut)", "DS-RX1 CUT", "DS-RX1 Cut"
+            let candidates = [
+                format!("{} (CUT)", printer_name),
+                format!("{} (Cut)", printer_name),
+                format!("{} CUT", printer_name),
+                format!("{} Cut", printer_name),
+            ];
+            match candidates.iter().find(|c| win32_printer_exists(c)) {
+                Some(cut_name) => {
+                    log::info!("[Printer] Path: (CUT) queue — auto-switching to CUT driver: '{}'", cut_name);
+                    cut_name.clone()
+                }
+                None => {
+                    log::warn!(
+                        "[Printer] Path: base printer — no Print Setup, not a DS-RX1 and no (CUT) queue for '{}': the strip prints uncut unless the driver's defaults cut",
+                        printer_name
+                    );
+                    printer_name.to_string()
+                }
+            }
+        }
+    } else {
+        // For no-cut: strip any CUT suffix to get base driver name
+        let upper = printer_name.to_uppercase();
+        let base_name = if upper.ends_with(" (CUT)") {
+            printer_name[..printer_name.len() - 6].to_string()
+        } else if upper.ends_with(" CUT") {
+            printer_name[..printer_name.len() - 4].to_string()
+        } else {
+            printer_name.to_string()
+        };
+        if base_name != printer_name && win32_printer_exists(&base_name) {
+            log::info!("[Printer] Path: base printer — using base (no-cut) driver: '{}'", base_name);
+            base_name
+        } else {
+            log::info!("[Printer] Path: base printer '{}'", printer_name);
+            printer_name.to_string()
+        }
+    }
+}
+
+/// The 4x6 sheet the Print Setup / DS-RX1 path prints on. "(6x4)" is the DS-RX1's real sheet;
+/// its other papers ("PR (4x6)" comes first on the Windows 11 driver) are not honoured the same
+/// way on every driver version.
+fn pick_sheet(paper_sizes: &[(i16, String)]) -> Option<&(i16, String)> {
+    paper_sizes
+        .iter()
+        .find(|(_, n)| n == "(6x4)")
+        .or_else(|| pick_sheet_legacy(paper_sizes))
+}
+
+/// The paper v1 always picked: the first 4x6 / 6x4 that is not a cut paper, else any paper
+/// that is not a cut paper.
+fn pick_sheet_legacy(paper_sizes: &[(i16, String)]) -> Option<&(i16, String)> {
+    paper_sizes
+        .iter()
+        .find(|(_, n)| {
+            let lower = n.to_lowercase();
+            (lower.contains("4x6") || lower.contains("6x4"))
+                && !lower.contains("cut") && !lower.contains("2x6")
+        })
+        .or_else(|| {
+            paper_sizes.iter().find(|(_, n)| {
+                let lower = n.to_lowercase();
+                !lower.contains("cut") && !lower.contains("2x6")
+            })
+        })
+}
+
+/// Puts this paper in the DEVMODE so the driver really uses it: the id, the form name (the
+/// DS-RX1 driver picks its paper by name, not by id), and no stored length / width (they would
+/// keep the driver on the sheet they describe, whatever was picked here).
+#[cfg(target_os = "windows")]
+fn set_sheet(dm: &mut windows::Win32::Graphics::Gdi::DEVMODEW, paper_id: i16, paper_name: &str) {
+    use windows::Win32::Graphics::Gdi::*;
+    dm.Anonymous1.Anonymous1.dmPaperSize = paper_id;
+    dm.Anonymous1.Anonymous1.dmPaperLength = 0;
+    dm.Anonymous1.Anonymous1.dmPaperWidth = 0;
+    dm.dmFields |= DM_PAPERSIZE;
+    let form: Vec<u16> = paper_name.encode_utf16().take(dm.dmFormName.len() - 1).collect();
+    dm.dmFormName = [0; 32];
+    dm.dmFormName[..form.len()].copy_from_slice(&form);
+    dm.dmFields |= DM_FORMNAME;
+    dm.dmFields = DEVMODE_FIELD_FLAGS(dm.dmFields.0 & !(DM_PAPERLENGTH.0 | DM_PAPERWIDTH.0));
+}
+
 /// Print an image using native Win32 GDI API.
 /// No PowerShell, no popup windows, full control over paper size and orientation.
-/// Auto-switches to "{printer_name} (CUT)" driver for cut frames if available.
+///
+/// Where the cut (and the driver's other settings) come from, first that applies:
+/// 1. a Print Setup saved from the admin menu for this printer and kind of sheet
+///    (print_setup.rs) — its whole DEVMODE is used;
+/// 2. a DNP DS-RX1 driver — the cut is set in the driver's own DEVMODE block (dnp_devmode.rs);
+/// 3. v1's "{printer_name} (CUT)" queue for strips, if it exists;
+/// 4. the selected printer as it is.
+/// On a DS-RX1 the cut is set by the frame's kind on paths 1 and 2 alike; only path 1 changes the paper, orientation and fit.
 #[cfg(target_os = "windows")]
 fn win32_gdi_print(printer_name: &str, image_path: &str, frame_type: &str) -> Result<(), String> {
     use windows::Win32::Graphics::Gdi::*;
@@ -143,57 +320,56 @@ fn win32_gdi_print(printer_name: &str, image_path: &str, frame_type: &str) -> Re
 
     let needs_cut = frame_type == "2x6" || frame_type == "6x2";
     let is_landscape = frame_type == "6x4" || frame_type == "6x2";
+    let kind = crate::print_setup::kind_for(frame_type);
 
-    // Auto-switch drivers: if needs_cut, try various CUT driver name patterns
-    // If no-cut, use base name (strip CUT suffix if present)
-    let actual_printer = if needs_cut {
-        let upper = printer_name.to_uppercase();
-        if upper.contains("CUT") {
-            // Already a CUT driver name
-            printer_name.to_string()
-        } else {
-            // Try common CUT driver naming patterns seen on customer machines:
-            // "DS-RX1 (CUT)", "DS-RX1 (Cut)", "DS-RX1 CUT", "DS-RX1 Cut"
-            let candidates = [
-                format!("{} (CUT)", printer_name),
-                format!("{} (Cut)", printer_name),
-                format!("{} CUT", printer_name),
-                format!("{} Cut", printer_name),
-            ];
-            let mut found: Option<String> = None;
-            for candidate in &candidates {
-                if win32_printer_exists(candidate) {
-                    log::info!("[Printer] Auto-switching to CUT driver: '{}'", candidate);
-                    found = Some(candidate.clone());
-                    break;
-                }
+    let default_dm = win32_default_devmode(printer_name);
+    let setup = crate::print_setup::saved_devmode(printer_name, kind).and_then(|saved| {
+        match default_dm.as_ref().map(|d| d.len()) {
+            Some(len) if len == saved.len() => Some(saved),
+            Some(len) => {
+                log::warn!(
+                    "[Printer] '{}' Print Setup ignored: made with another driver version ({} bytes, driver now {}); redo it in the admin menu",
+                    kind, saved.len(), len
+                );
+                None
             }
-            if let Some(cut_name) = found {
-                cut_name
-            } else {
-                log::info!("[Printer] No CUT driver variant found for '{}', using as-is", printer_name);
-                printer_name.to_string()
+            None => {
+                log::warn!("[Printer] '{}' Print Setup ignored: could not read the driver's settings for '{}'", kind, printer_name);
+                None
             }
         }
+    });
+    let driver_name = win32_driver_name(printer_name);
+    let is_dnp = auto_cut_supported(driver_name.as_deref(), default_dm.as_deref());
+    if !is_dnp && default_dm.as_deref().is_some_and(|dm| crate::dnp_devmode::cut(dm).is_some()) {
+        log::warn!(
+            "[Printer] '{}' (driver '{}') has a DNP-style settings block but is not a DS-RX1: the app leaves its cut alone",
+            printer_name, driver_name.as_deref().unwrap_or("?")
+        );
+    }
+    // Path 1 also prints on the whole 6x4 sheet whatever the stored preferences hold (ported
+    // from v2 c17d151): staff opted in by saving a setup, and check the result as they do.
+    // Paths 2-4 keep v1's paper pick, orientation and page fit, so the Paper Position every
+    // DS-RX1 booth was calibrated with still lines up; a DS-RX1 only gets its cut flag set.
+    let modern = setup.is_some();
+
+    let actual_printer = if setup.is_some() {
+        log::info!("[Printer] Path: saved '{}' Print Setup for '{}'", kind, printer_name);
+        printer_name.to_string()
+    } else if is_dnp {
+        log::info!(
+            "[Printer] Path: DS-RX1 driver on '{}' — 2-inch cut {} in its DEVMODE",
+            printer_name, if needs_cut { "on" } else { "off" }
+        );
+        printer_name.to_string()
     } else {
-        // For no-cut: strip any CUT suffix to get base driver name
-        let upper = printer_name.to_uppercase();
-        let base_name = if upper.ends_with(" (CUT)") || upper.ends_with(" (CUT)") {
-            printer_name[..printer_name.len() - 6].to_string()
-        } else if upper.ends_with(" CUT") {
-            printer_name[..printer_name.len() - 4].to_string()
-        } else {
-            printer_name.to_string()
-        };
-        if base_name != printer_name && win32_printer_exists(&base_name) {
-            log::info!("[Printer] Using base (no-cut) driver: '{}'", base_name);
-            base_name
-        } else {
-            printer_name.to_string()
-        }
+        legacy_cut_queue(printer_name, needs_cut)
     };
 
     log::info!("[Printer] Actual printer for job: '{}'", actual_printer);
+
+    let img = image::open(image_path)
+        .map_err(|e| format!("Failed to open image for printing: {}", e))?;
 
     let wide_name = to_wide(&actual_printer);
     let wide_winspool = to_wide("WINSPOOL");
@@ -224,13 +400,12 @@ fn win32_gdi_print(printer_name: &str, image_path: &str, frame_type: &str) -> Re
 
         // 3. Get current DEVMODE
         let mut dm_buf = vec![0u8; dm_size as usize];
-        let dm_ptr = dm_buf.as_mut_ptr() as *mut DEVMODEW;
 
         let res = DocumentPropertiesW(
             HWND::default(),
             printer_handle,
             PCWSTR(wide_name.as_ptr()),
-            Some(dm_ptr),
+            Some(dm_buf.as_mut_ptr() as *mut DEVMODEW),
             None,
             2, // DM_OUT_BUFFER
         );
@@ -238,6 +413,16 @@ fn win32_gdi_print(printer_name: &str, image_path: &str, frame_type: &str) -> Re
         if res < 0 {
             let _ = ClosePrinter(printer_handle);
             return Err("DocumentProperties: failed to get DEVMODE".into());
+        }
+
+        // The saved setup replaces the defaults whole; the paper, scale, resolution and
+        // orientation are still set below.
+        if let Some(saved) = &setup {
+            if saved.len() == dm_buf.len() {
+                dm_buf.copy_from_slice(saved);
+            } else {
+                log::warn!("[Printer] Print Setup no longer fits the driver's DEVMODE; using the driver's defaults");
+            }
         }
 
         // 4. Find and set paper size
@@ -249,66 +434,116 @@ fn win32_gdi_print(printer_name: &str, image_path: &str, frame_type: &str) -> Re
         }
 
         // Always select 4x6 (or 6x4) paper size — even for cut frames.
-        // The CUT driver handles cutting automatically; we just need to
-        // print the full 4x6 sheet and let the printer cut it.
-        let selected = paper_sizes.iter().find(|(_, n)| {
-            let lower = n.to_lowercase();
-            (lower.contains("4x6") || lower.contains("6x4"))
-                && !lower.contains("cut") && !lower.contains("2x6")
-        }).or_else(|| {
-            // Fallback: if no explicit 4x6 name, try any paper without "cut" keyword
-            paper_sizes.iter().find(|(_, n)| {
-                let lower = n.to_lowercase();
-                !lower.contains("cut") && !lower.contains("2x6")
-            })
-        });
+        // The cut (Print Setup, DS-RX1 block or CUT driver) splits the full 4x6 sheet.
+        let selected = if modern { pick_sheet(&paper_sizes) } else { pick_sheet_legacy(&paper_sizes) };
+        let dnp_devmode_in_use = modern && crate::dnp_devmode::cut(&dm_buf).is_some();
 
-        let dm = &mut *dm_ptr;
+        {
+            let dm = &mut *(dm_buf.as_mut_ptr() as *mut DEVMODEW);
+            match selected {
+                Some((paper_id, paper_name)) if modern => {
+                    set_sheet(dm, *paper_id, paper_name);
+                    log::info!("[Printer] Selected paper: \"{}\" (id={})", paper_name, paper_id);
+                }
+                Some((paper_id, paper_name)) => {
+                    dm.Anonymous1.Anonymous1.dmPaperSize = *paper_id;
+                    dm.dmFields |= DM_PAPERSIZE;
+                    log::info!("[Printer] Selected paper: \"{}\" (id={})", paper_name, paper_id);
+                }
+                None => {
+                    log::warn!("[Printer] No matching paper for frame_type={}, using driver default", frame_type);
+                }
+            }
 
-        if let Some((paper_id, paper_name)) = selected {
-            dm.Anonymous1.Anonymous1.dmPaperSize = *paper_id;
-            dm.dmFields |= DM_PAPERSIZE;
-            log::info!("[Printer] Selected paper: \"{}\" (id={})", paper_name, paper_id);
+            if modern {
+                dm.Anonymous1.Anonymous1.dmScale = 100;
+                dm.dmFields |= DM_SCALE;
+                if dnp_devmode_in_use {
+                    // Printing Preferences may hold 600 dpi; the pictures are made for 300.
+                    dm.Anonymous1.Anonymous1.dmPrintQuality = 300;
+                    dm.dmYResolution = 300;
+                    dm.dmFields |= DM_PRINTQUALITY | DM_YRESOLUTION;
+                }
+            }
+        }
+
+        // 5. A device context. Path 1 (saved setup): the sheet must have the picture's shape —
+        // portrait first, landscape when the driver's page comes out the other way round.
+        // Paths 2-4: the orientation follows the frame type, as before.
+        let picture = (img.width(), img.height());
+        let orientations: &[i16] = if modern {
+            &[1, 2]
+        } else if is_landscape {
+            &[2]
         } else {
-            log::warn!("[Printer] No matching paper for frame_type={}, using driver default", frame_type);
+            &[1]
+        };
+        let mut made = None;
+        for &orientation in orientations {
+            let mut input = dm_buf.clone();
+            let in_dm = input.as_mut_ptr() as *mut DEVMODEW;
+            (*in_dm).Anonymous1.Anonymous1.dmOrientation = orientation;
+            (*in_dm).dmFields |= DM_ORIENTATION;
+            let mut merged = vec![0u8; input.len()];
+            let res = DocumentPropertiesW(
+                HWND::default(),
+                printer_handle,
+                PCWSTR(wide_name.as_ptr()),
+                Some(merged.as_mut_ptr() as *mut DEVMODEW),
+                Some(in_dm as *const _),
+                10, // DM_IN_BUFFER(8) | DM_OUT_BUFFER(2)
+            );
+            if res < 0 {
+                log::warn!("[Printer] DocumentProperties merge failed; using the DEVMODE as built");
+                merged = input;
+            }
+
+            // After the driver's merge, so nothing resets it: a DS-RX1 cuts by this frame's
+            // kind, whatever a Print Setup was saved with (paths 1 and 2; a no-op elsewhere).
+            if is_dnp && crate::dnp_devmode::set_cut(&mut merged, needs_cut) {
+                log::info!("[Printer] DS-RX1 2-inch cut: {}", if needs_cut { "on" } else { "off" });
+            }
+
+            let hdc = CreateDCW(
+                PCWSTR(wide_winspool.as_ptr()),
+                PCWSTR(wide_name.as_ptr()),
+                PCWSTR::null(),
+                Some(merged.as_ptr() as *const DEVMODEW),
+            );
+            if hdc.is_invalid() {
+                continue;
+            }
+            let sheet = (GetDeviceCaps(hdc, PHYSICALWIDTH), GetDeviceCaps(hdc, PHYSICALHEIGHT));
+            log::info!("[Printer] Orientation {}: sheet {}x{}", orientation, sheet.0, sheet.1);
+            if let Some((old, _)) = made.replace((hdc, merged)) {
+                let _ = DeleteDC(old);
+            }
+            if sheet_fits(sheet, picture) {
+                break;
+            }
         }
-
-        // Set orientation
-        dm.Anonymous1.Anonymous1.dmOrientation = if is_landscape { 2 } else { 1 };
-        dm.dmFields |= DM_ORIENTATION;
-
-        // Apply modified DEVMODE
-        DocumentPropertiesW(
-            HWND::default(),
-            printer_handle,
-            PCWSTR(wide_name.as_ptr()),
-            Some(dm_ptr),
-            Some(dm_ptr as *const _),
-            10, // DM_IN_BUFFER(8) | DM_OUT_BUFFER(2)
-        );
-
         let _ = ClosePrinter(printer_handle);
-
-        // 5. Create device context with modified DEVMODE
-        let hdc = CreateDCW(
-            PCWSTR(wide_winspool.as_ptr()),
-            PCWSTR(wide_name.as_ptr()),
-            PCWSTR::null(),
-            Some(dm_ptr as *const _),
-        );
-
-        if hdc.is_invalid() {
+        // The DEVMODE stays alive until the DC is gone.
+        let Some((hdc, _devmode)) = made else {
             return Err("CreateDC failed".into());
+        };
+
+        // 6. The printable page, the whole sheet and where the page sits on the sheet
+        let page = (GetDeviceCaps(hdc, HORZRES), GetDeviceCaps(hdc, VERTRES));
+        let sheet = (GetDeviceCaps(hdc, PHYSICALWIDTH), GetDeviceCaps(hdc, PHYSICALHEIGHT));
+        let offset = (GetDeviceCaps(hdc, PHYSICALOFFSETX), GetDeviceCaps(hdc, PHYSICALOFFSETY));
+        log::info!("[Printer] Page: {}x{} device units, sheet {}x{}, page at ({},{})",
+            page.0, page.1, sheet.0, sheet.1, offset.0, offset.1);
+        if modern {
+            if page != sheet {
+                log::warn!("[Printer] The printable page is smaller than the sheet (Border on in Printing Preferences?): the picture's edges are cut off");
+            }
+            if !sheet_fits(sheet, picture) {
+                log::warn!("[Printer] No orientation gives a sheet the picture's shape; it prints smaller");
+            }
         }
 
-        // 6. Get printable area
-        let page_w = GetDeviceCaps(hdc, HORZRES);
-        let page_h = GetDeviceCaps(hdc, VERTRES);
-        log::info!("[Printer] Page: {}x{} device units", page_w, page_h);
-
-        // 7. Load image and convert to BGRA bottom-up (Windows bitmap format)
-        let img = image::open(image_path)
-            .map_err(|e| format!("Failed to open image for printing: {}", e))?;
+        // 7. Convert the image to BGRA bottom-up (Windows bitmap format)
         let rgba = img.to_rgba8();
         let (img_w, img_h) = (rgba.width(), rgba.height());
         let raw = rgba.as_raw();
@@ -338,35 +573,32 @@ fn win32_gdi_print(printer_name: &str, image_path: &str, frame_type: &str) -> Re
         };
 
         // Extract raw isize handle for FFI calls
-        // CreatedHDC -> HDC -> isize (all repr(transparent))
+        // HDC -> isize (repr(transparent))
         let raw_hdc: isize = std::mem::transmute_copy(&hdc);
 
         if print_ffi::StartDocW(raw_hdc, &doc_info) <= 0 {
+            let _ = DeleteDC(hdc);
             return Err("StartDoc failed".into());
         }
 
         if print_ffi::StartPage(raw_hdc) <= 0 {
             print_ffi::EndDoc(raw_hdc);
+            let _ = DeleteDC(hdc);
             return Err("StartPage failed".into());
         }
 
         SetStretchBltMode(hdc, HALFTONE);
 
-        // Fit image to page preserving aspect ratio, centered.
-        let page_w_f = page_w as f64;
-        let page_h_f = page_h as f64;
-        let img_w_f = img_w as f64;
-        let img_h_f = img_h as f64;
-        let scale_w = page_w_f / img_w_f;
-        let scale_h = page_h_f / img_h_f;
-        let scale = scale_w.min(scale_h);
-        let dst_w = (img_w_f * scale).round() as i32;
-        let dst_h = (img_h_f * scale).round() as i32;
-        let dst_x = (page_w - dst_w) / 2;
-        let dst_y = (page_h - dst_h) / 2;
+        // Fit image preserving aspect ratio, centered: on the whole sheet for path 1
+        // (so Border does not shrink it), on the printable page for paths 2-4 (as before).
+        let (dst_x, dst_y, dst_w, dst_h) = if modern {
+            place_on_sheet(sheet, offset, (img_w, img_h))
+        } else {
+            place_on_sheet(page, (0, 0), (img_w, img_h))
+        };
         log::info!(
-            "[Printer] Scale mode (needs_cut={}): page {}x{}, image {}x{}, scale {:.4}, draw at ({},{}) size {}x{}",
-            needs_cut, page_w, page_h, img_w, img_h, scale, dst_x, dst_y, dst_w, dst_h
+            "[Printer] Scale mode (needs_cut={}, fit to {}): image {}x{}, draw at ({},{}) size {}x{}",
+            needs_cut, if modern { "sheet" } else { "page" }, img_w, img_h, dst_x, dst_y, dst_w, dst_h
         );
 
         let bmi = BITMAPINFO {
@@ -398,9 +630,137 @@ fn win32_gdi_print(printer_name: &str, image_path: &str, frame_type: &str) -> Re
 
         print_ffi::EndPage(raw_hdc);
         print_ffi::EndDoc(raw_hdc);
+        let _ = DeleteDC(hdc);
 
         log::info!("[Printer] Print job sent successfully via Win32 GDI");
         Ok(())
+    }
+}
+
+/// Whether a sheet has the picture's shape (both landscape, or both not).
+fn sheet_fits(sheet: (i32, i32), picture: (u32, u32)) -> bool {
+    (sheet.0 > sheet.1) == (picture.0 > picture.1)
+}
+
+/// Where to draw a picture, in page units, so it fills the area (aspect kept, centered).
+/// `offset` is where the printable page starts on that area.
+fn place_on_sheet(sheet: (i32, i32), offset: (i32, i32), picture: (u32, u32)) -> (i32, i32, i32, i32) {
+    let (pw, ph) = (picture.0 as f64, picture.1 as f64);
+    let scale = (sheet.0 as f64 / pw).min(sheet.1 as f64 / ph);
+    let (w, h) = ((pw * scale).round() as i32, (ph * scale).round() as i32);
+    ((sheet.0 - w) / 2 - offset.0, (sheet.1 - h) / 2 - offset.1, w, h)
+}
+
+/// The printer's own Printing Preferences window (the driver's dialog), owned by `owner`,
+/// showing `start` when it fits this driver, else the defaults on the 4x6 sheet, portrait.
+/// Some(the whole DEVMODE) on OK, None on Cancel. Blocks until the window closes.
+#[cfg(target_os = "windows")]
+pub fn prompt_devmode(printer_name: &str, owner: isize, start: Option<&[u8]>) -> Result<Option<Vec<u8>>, String> {
+    use windows::Win32::Foundation::{HANDLE, HWND};
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, DM_ORIENTATION};
+    use windows::Win32::Graphics::Printing::{ClosePrinter, DocumentPropertiesW, OpenPrinterW};
+    use windows::core::PCWSTR;
+
+    const DM_OUT_BUFFER: u32 = 2;
+    const DM_IN_PROMPT: u32 = 4;
+    const DM_IN_BUFFER: u32 = 8;
+    const IDOK: i32 = 1;
+
+    let wide_name = to_wide(printer_name);
+    unsafe {
+        let mut handle = HANDLE::default();
+        OpenPrinterW(PCWSTR(wide_name.as_ptr()), &mut handle, None)
+            .map_err(|e| format!("OpenPrinter failed: {e}"))?;
+        let close = |h| { let _ = ClosePrinter(h); };
+
+        let size = DocumentPropertiesW(HWND::default(), handle, PCWSTR(wide_name.as_ptr()), None, None, 0);
+        if size <= 0 {
+            close(handle);
+            return Err("DocumentProperties: failed to get DEVMODE size".into());
+        }
+        let mut input = vec![0u8; size as usize];
+        let res = DocumentPropertiesW(
+            HWND::default(), handle, PCWSTR(wide_name.as_ptr()),
+            Some(input.as_mut_ptr() as *mut DEVMODEW), None, DM_OUT_BUFFER,
+        );
+        if res < 0 {
+            close(handle);
+            return Err("DocumentProperties: failed to get DEVMODE".into());
+        }
+        match start {
+            Some(saved) if saved.len() == input.len() => input.copy_from_slice(saved),
+            _ => {
+                // First setup: the sheet the booth prints on, so staff only change the cut.
+                let papers = match win32_get_paper_sizes(printer_name) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        close(handle);
+                        return Err(e);
+                    }
+                };
+                let dm = &mut *(input.as_mut_ptr() as *mut DEVMODEW);
+                if let Some((id, name)) = pick_sheet(&papers) {
+                    set_sheet(dm, *id, name);
+                }
+                dm.Anonymous1.Anonymous1.dmOrientation = 1;
+                dm.dmFields |= DM_ORIENTATION;
+            }
+        }
+
+        let mut output = vec![0u8; size as usize];
+        let answer = DocumentPropertiesW(
+            HWND(owner as *mut _), handle, PCWSTR(wide_name.as_ptr()),
+            Some(output.as_mut_ptr() as *mut DEVMODEW),
+            Some(input.as_ptr() as *const DEVMODEW),
+            DM_IN_PROMPT | DM_IN_BUFFER | DM_OUT_BUFFER,
+        );
+        close(handle);
+        if answer < 0 {
+            return Err("the printer's settings window could not open".into());
+        }
+        Ok((answer == IDOK).then_some(output))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sheet_shape_matches_the_picture() {
+        assert!(sheet_fits((1240, 1844), (1200, 1800)));
+        assert!(sheet_fits((1844, 1240), (1800, 1200)));
+        assert!(!sheet_fits((1844, 1240), (1200, 1800)));
+        assert!(!sheet_fits((1240, 1844), (1800, 1200)));
+    }
+
+    #[test]
+    fn a_picture_fills_the_sheet() {
+        assert_eq!(place_on_sheet((1240, 1844), (0, 0), (1200, 1800)), (5, 0, 1229, 1844));
+    }
+
+    #[test]
+    fn a_border_does_not_shrink_the_picture() {
+        // Border on: page 1724x1120 at (60,60) on a 1844x1240 sheet. Same size, moved back.
+        assert_eq!(place_on_sheet((1844, 1240), (60, 60), (1800, 1200)), (-60, -55, 1844, 1229));
+    }
+
+    fn papers(names: &[&str]) -> Vec<(i16, String)> {
+        names.iter().enumerate().map(|(i, n)| (i as i16 + 1, n.to_string())).collect()
+    }
+
+    #[test]
+    fn the_setup_path_prefers_the_ds_rx1_sheet() {
+        let p = papers(&["PR (4x6)", "PR (2x6) Cut", "(6x4)"]);
+        assert_eq!(pick_sheet(&p).map(|(_, n)| n.as_str()), Some("(6x4)"));
+        assert_eq!(pick_sheet_legacy(&p).map(|(_, n)| n.as_str()), Some("PR (4x6)"));
+    }
+
+    #[test]
+    fn other_printers_get_the_same_paper_as_before() {
+        let p = papers(&["Letter", "4x6 Cut", "4x6"]);
+        assert_eq!(pick_sheet(&p), pick_sheet_legacy(&p));
+        assert_eq!(pick_sheet(&p).map(|(_, n)| n.as_str()), Some("4x6"));
     }
 }
 
@@ -984,5 +1344,32 @@ pub async fn get_printer_paper_sizes(printer_name: String) -> Result<Vec<String>
     {
         let _ = printer_name;
         Ok(vec!["Paper size query not supported on this platform".to_string()])
+    }
+}
+
+#[cfg(test)]
+mod auto_cut_tests {
+    use super::auto_cut_supported;
+
+    /// A DEVMODE with a DS-RX1-style "TFSM" block (see dnp_devmode.rs).
+    fn devmode_with_block() -> Vec<u8> {
+        let public = 0xDCusize;
+        let mut dm = vec![0u8; public];
+        dm[0x44..0x46].copy_from_slice(&(public as u16).to_le_bytes());
+        dm[0x46..0x48].copy_from_slice(&(0x7Cu16).to_le_bytes());
+        let mut block = vec![0u8; 0x7C];
+        block[..4].copy_from_slice(&0x7Cu32.to_le_bytes());
+        block[4..8].copy_from_slice(b"TFSM");
+        dm.extend(block);
+        dm
+    }
+
+    #[test]
+    fn only_the_ds_rx1_driver_gets_auto_cut() {
+        let dm = devmode_with_block();
+        assert!(auto_cut_supported(Some("DS-RX1"), Some(&dm)));
+        assert!(!auto_cut_supported(Some("DNP QW410"), Some(&dm)), "a look-alike block is not enough");
+        assert!(!auto_cut_supported(None, Some(&dm)));
+        assert!(!auto_cut_supported(Some("DS-RX1"), Some(&[0u8; 0xDC])));
     }
 }

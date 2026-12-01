@@ -2,12 +2,36 @@ use futures_util::StreamExt;
 use log::{error, info, warn};
 use reqwest::Client;
 use serde_json::Value;
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Notify;
 
 use crate::api::API_BASE_URL;
+
+/// The backend writes a heartbeat every 10 s. Nothing for this long means the connection
+/// is dead even if the socket never said so (Wi-Fi drop, router reboot), so reconnect.
+const READ_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+
+/// Longest wait between reconnect attempts. The booth never gives up: it used to stop
+/// after 100 attempts (about 1.5 h offline) and then ignored every command until restarted.
+const MAX_RECONNECT_DELAY_SECS: u64 = 60;
+
+/// Command ids already handled. The backend re-sends a command it has no ack for when the
+/// booth reconnects, so the same id can arrive twice; it must not run twice.
+static SEEN_COMMANDS: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
+const SEEN_COMMANDS_KEPT: usize = 200;
+
+/// Up to 1 s of jitter, so booths do not all reconnect in the same second after a deploy.
+fn reconnect_jitter() -> Duration {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    Duration::from_millis(u64::from(nanos % 1000))
+}
 
 /// SSE Client that runs in the Rust backend.
 /// Maintains a persistent HTTP connection to the backend SSE endpoint.
@@ -58,7 +82,6 @@ impl SseClient {
             let client = Client::new();
             let mut reconnect_delay: u64 = 5;
             let mut reconnect_attempts: u32 = 0;
-            let max_reconnect_attempts: u32 = 100; // effectively unlimited
 
             loop {
                 if !running.load(Ordering::Relaxed) {
@@ -66,8 +89,10 @@ impl SseClient {
                     break;
                 }
 
+                // ack=1: this app acks commands (POST /api/sse/machine/ack) and skips repeats,
+                // so the backend may re-send ones it has no ack for when we reconnect.
                 let url = format!(
-                    "{}/api/sse/machine/connect?machineId={}",
+                    "{}/api/sse/machine/connect?machineId={}&ack=1",
                     API_BASE_URL, machine_id
                 );
                 info!("[SSE] Connecting to: {}", url);
@@ -112,7 +137,17 @@ impl SseClient {
 
                             loop {
                                 tokio::select! {
-                                    chunk = stream.next() => {
+                                    chunk = tokio::time::timeout(READ_IDLE_TIMEOUT, stream.next()) => {
+                                        let chunk = match chunk {
+                                            Ok(chunk) => chunk,
+                                            Err(_) => {
+                                                warn!(
+                                                    "[SSE] Nothing received for {}s (heartbeat is every 10s) - reconnecting",
+                                                    READ_IDLE_TIMEOUT.as_secs()
+                                                );
+                                                break;
+                                            }
+                                        };
                                         match chunk {
                                             Some(Ok(bytes)) => {
                                                 let text = String::from_utf8_lossy(&bytes);
@@ -128,6 +163,9 @@ impl SseClient {
                                                         if !current_data.is_empty() {
                                                             process_sse_event(
                                                                 &app,
+                                                                &client,
+                                                                &machine_id,
+                                                                &machine_port,
                                                                 &current_event,
                                                                 &current_data,
                                                             );
@@ -183,22 +221,19 @@ impl SseClient {
                     break;
                 }
 
-                // Reconnect with exponential backoff
-                reconnect_attempts += 1;
-                if reconnect_attempts >= max_reconnect_attempts {
-                    error!("[SSE] Max reconnect attempts reached");
-                    break;
-                }
-
-                let delay = std::cmp::min(reconnect_delay, 60);
+                // Reconnect with exponential backoff, forever (see MAX_RECONNECT_DELAY_SECS)
+                reconnect_attempts = reconnect_attempts.saturating_add(1);
+                let delay = Duration::from_secs(std::cmp::min(reconnect_delay, MAX_RECONNECT_DELAY_SECS))
+                    + reconnect_jitter();
                 warn!(
-                    "[SSE] Reconnecting in {}s (attempt {}/{})",
-                    delay, reconnect_attempts, max_reconnect_attempts
+                    "[SSE] Reconnecting in {:.1}s (attempt {})",
+                    delay.as_secs_f32(),
+                    reconnect_attempts
                 );
 
                 // Wait for delay or shutdown signal
                 tokio::select! {
-                    _ = tokio::time::sleep(std::time::Duration::from_secs(delay)) => {}
+                    _ = tokio::time::sleep(delay) => {}
                     _ = shutdown.notified() => {
                         info!("[SSE] Shutdown during reconnect wait");
                         connected.store(false, Ordering::Relaxed);
@@ -207,7 +242,7 @@ impl SseClient {
                     }
                 }
 
-                reconnect_delay = std::cmp::min(reconnect_delay * 2, 60);
+                reconnect_delay = std::cmp::min(reconnect_delay * 2, MAX_RECONNECT_DELAY_SECS);
             }
 
             connected.store(false, Ordering::Relaxed);
@@ -261,7 +296,14 @@ impl SseClient {
 
 /// Process a parsed SSE event and emit it to the frontend via Tauri events.
 /// Also handles shutdown/maintenance events directly from the Rust backend.
-fn process_sse_event(app: &AppHandle, event_type: &str, data: &str) {
+fn process_sse_event(
+    app: &AppHandle,
+    client: &Client,
+    machine_id: &str,
+    machine_port: &str,
+    event_type: &str,
+    data: &str,
+) {
     // Try to parse data as JSON
     let parsed: Value = match serde_json::from_str(data) {
         Ok(v) => v,
@@ -283,6 +325,16 @@ fn process_sse_event(app: &AppHandle, event_type: &str, data: &str) {
     };
 
     info!("[SSE] Event: {} -> {:?}", event_name, parsed);
+
+    // A command the backend wants acked: ack it at once (even a repeat, so the backend stops
+    // re-sending it), then handle it only the first time its id is seen.
+    if let Some(command_id) = parsed.get("commandId").and_then(|v| v.as_str()) {
+        send_ack(client, machine_id, machine_port, command_id);
+        if !first_time_seen(command_id) {
+            info!("[SSE] {} {} already handled - skipping repeat", event_name, command_id);
+            return;
+        }
+    }
 
     // Emit to frontend
     let _ = app.emit(
@@ -373,5 +425,70 @@ fn process_sse_event(app: &AppHandle, event_type: &str, data: &str) {
             // Frontend useSSE.ts will handle the onConfigUpdated callback
         }
         _ => {}
+    }
+}
+
+/// True the first time a command id is seen, false for a repeat.
+fn first_time_seen(command_id: &str) -> bool {
+    let mut seen = SEEN_COMMANDS.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.iter().any(|id| id == command_id) {
+        return false;
+    }
+    seen.push_back(command_id.to_string());
+    while seen.len() > SEEN_COMMANDS_KEPT {
+        seen.pop_front();
+    }
+    true
+}
+
+/// Tells the backend this command arrived, so it stops re-sending it. Best effort: if the
+/// ack is lost the backend re-sends the command on the next reconnect and we skip it.
+fn send_ack(client: &Client, machine_id: &str, machine_port: &str, command_id: &str) {
+    let client = client.clone();
+    let url = format!("{}/api/sse/machine/ack", API_BASE_URL);
+    let body = serde_json::json!({ "machineId": machine_id, "commandId": command_id });
+    let machine_id = machine_id.to_string();
+    let machine_port = machine_port.to_string();
+    let command_id = command_id.to_string();
+    tauri::async_runtime::spawn(async move {
+        let result = client
+            .post(&url)
+            .header("X-Machine-Id", &machine_id)
+            .header("X-Machine-Port", &machine_port)
+            .timeout(Duration::from_secs(10))
+            .json(&body)
+            .send()
+            .await;
+        match result {
+            Ok(res) if res.status().is_success() => {}
+            Ok(res) => warn!("[SSE] Ack {} answered {}", command_id, res.status()),
+            Err(e) => warn!("[SSE] Ack {} failed: {}", command_id, e),
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_id_runs_once() {
+        assert!(first_time_seen("cmd-a"));
+        assert!(!first_time_seen("cmd-a"));
+        assert!(first_time_seen("cmd-b"));
+    }
+
+    #[test]
+    fn only_the_latest_ids_are_kept() {
+        for i in 0..(SEEN_COMMANDS_KEPT + 5) {
+            first_time_seen(&format!("bulk-{}", i));
+        }
+        assert!(first_time_seen("bulk-0"), "the oldest id was dropped");
+        assert!(!first_time_seen(&format!("bulk-{}", SEEN_COMMANDS_KEPT + 4)));
+    }
+
+    #[test]
+    fn jitter_stays_under_a_second() {
+        assert!(reconnect_jitter() < Duration::from_secs(1));
     }
 }

@@ -6,6 +6,11 @@ import { getVersion } from "@tauri-apps/api/app";
 import CameraConfigModal from "./CameraConfigModal";
 import PrinterConfigModal from "./PrinterConfigModal";
 import PaperPositionModal from "./PaperPositionModal";
+import PrintSetupModal, {
+  loadPrintSetupStatus,
+  printSetupSummary,
+  type PrintSetupStatus,
+} from "./PrintSetupModal";
 import { clearPaperConfigs } from "../utils/paperStore";
 import {
   DEFAULT_CLOSE_APP_PIN,
@@ -44,8 +49,10 @@ export default function ContextMenu({
 }: Props) {
   const navigate = useNavigate();
   const [activeModal, setActiveModal] = useState<
-    "camera" | "printer" | "paper" | "pin" | null
+    "camera" | "printer" | "printSetup" | "paper" | "pin" | null
   >(null);
+  /** ตั้งค่าการพิมพ์ (Print setup) ของเครื่องพิมพ์ที่เลือก — null = ยังไม่รู้ */
+  const [printSetupStatus, setPrintSetupStatus] = useState<PrintSetupStatus | null>(null);
   const [showResetConfirm, setShowResetConfirm] = useState(false);
 
   // ปุ่มเตรียมเครื่องให้อัปเดตอัตโนมัติได้ (Defender exclusion + ยกสิทธิ์เงียบ)
@@ -138,6 +145,24 @@ export default function ContextMenu({
     // Mirror mode
     setMirrorModeState(localStorage.getItem("mirrorMode") !== "false");
   }, [open]);
+
+  // สถานะ Print setup — โหลดใหม่ทุกครั้งที่กลับมาหน้าเมนูหลัก (อาจเพิ่งเปลี่ยนเครื่องพิมพ์/เพิ่งตั้งค่า)
+  useEffect(() => {
+    if (!open || !isMenuUnlocked || activeModal !== null) return;
+    const printer = localStorage.getItem("selectedPrinter") || "";
+    if (!printer) {
+      setPrintSetupStatus(null);
+      return;
+    }
+    let cancelled = false;
+    loadPrintSetupStatus(printer)
+      .then((s) => { if (!cancelled) setPrintSetupStatus(s); })
+      .catch((e) => {
+        appLogger.error("[ContextMenu]", `printer_setup_status error: ${e}`);
+        if (!cancelled) setPrintSetupStatus(null);
+      });
+    return () => { cancelled = true; };
+  }, [open, isMenuUnlocked, activeModal]);
 
   const handleFormatReset = async () => {
     // Clear all config from localStorage
@@ -487,6 +512,10 @@ export default function ContextMenu({
     return <PrinterConfigModal open={true} onClose={() => setActiveModal(null)} />;
   }
 
+  if (activeModal === "printSetup") {
+    return <PrintSetupModal open={true} onClose={() => setActiveModal(null)} />;
+  }
+
   if (activeModal === "paper") {
     return <PaperPositionModal open={true} onClose={() => setActiveModal(null)} />;
   }
@@ -629,6 +658,21 @@ export default function ContextMenu({
             <div style={{ fontWeight: 600 }}>Printer Config</div>
             <div style={{ fontSize: 11, opacity: 0.6, marginTop: 2 }}>
               {printerStatus}
+            </div>
+          </div>
+          <span style={{ opacity: 0.4, fontSize: 18 }}>›</span>
+        </button>
+
+        {/* 2b. Print setup — ตั้งค่าการตัดจากหน้า Printing Preferences ของเครื่องพิมพ์ (แทนเครื่องพิมพ์ (CUT)) */}
+        <button
+          className="context-menu-item context-menu-config-item"
+          onClick={() => setActiveModal("printSetup")}
+        >
+          <span style={{ fontSize: 24 }}>✂️</span>
+          <div style={{ flex: 1, textAlign: "left" }}>
+            <div style={{ fontWeight: 600 }}>ตั้งค่าการพิมพ์ / Print setup</div>
+            <div style={{ fontSize: 11, opacity: 0.6, marginTop: 2 }}>
+              {printSetupSummary(printSetupStatus)}
             </div>
           </div>
           <span style={{ opacity: 0.4, fontSize: 18 }}>›</span>
