@@ -55,6 +55,8 @@ export interface MachineData {
   paperLevel: number;
   isMaintenanceMode: boolean;
   isKsherEnabled?: boolean;
+  /** Show the Print again button on the result page. Absent on older backends = shown. */
+  isPrintAgainEnabled?: boolean;
   /**
    * Payment Options this booth offers, from the backend init response. Absent when the
    * backend predates Payment Options — see config/paymentOptions.ts for the fallback.
