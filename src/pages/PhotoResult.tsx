@@ -92,6 +92,9 @@ export default function PhotoResult({ theme, machineData, onFormatReset, onBefor
 
   // ปุ่ม "Print again" — modal เลือกจำนวน/จ่ายเงินแล้วพิมพ์รูปเดิมซ้ำ
   const [showReprintModal, setShowReprintModal] = useState(false);
+  // เปิดปิดต่อเครื่องจาก dashboard — backend เก่าที่ยังไม่ส่งค่านี้มาให้แสดงปุ่มเหมือนเดิม
+  // ซ่อนแค่ปุ่ม ไม่ปิด modal ที่เปิดอยู่: ปิดสวิตช์ระหว่างลูกค้าจ่ายเงินต้องไม่ทำให้รายการหลุด
+  const isPrintAgainEnabled = machineData.isPrintAgainEnabled !== false;
   // เพิ่มค่าเพื่อ remount Countdown ให้เริ่มนับใหม่สดๆ หลังปิด modal
   const [countdownKey, setCountdownKey] = useState(0);
   const originalTransactionId: string =
@@ -1101,26 +1104,28 @@ export default function PhotoResult({ theme, machineData, onFormatReset, onBefor
           {isUploading ? "⏳ กำลังอัปโหลด..." : "กลับหน้าหลัก / HOME"}
         </button>
 
-        <button
-          onClick={handleOpenReprint}
-          disabled={!composedImage || printStatus === "printing"}
-          style={{
-            width: "100%",
-            maxWidth: 480,
-            padding: "6px 16px",
-            borderRadius: 10,
-            background: "transparent",
-            color: theme.primaryColor,
-            border: `2px solid ${theme.primaryColor}`,
-            fontSize: 15,
-            fontWeight: 600,
-            cursor: !composedImage || printStatus === "printing" ? "not-allowed" : "pointer",
-            opacity: !composedImage || printStatus === "printing" ? 0.6 : 1,
-            transition: "all 0.3s ease",
-          }}
-        >
-          พิมพ์รูปเพิ่ม / Print again
-        </button>
+        {isPrintAgainEnabled && (
+          <button
+            onClick={handleOpenReprint}
+            disabled={!composedImage || printStatus === "printing"}
+            style={{
+              width: "100%",
+              maxWidth: 480,
+              padding: "6px 16px",
+              borderRadius: 10,
+              background: "transparent",
+              color: theme.primaryColor,
+              border: `2px solid ${theme.primaryColor}`,
+              fontSize: 15,
+              fontWeight: 600,
+              cursor: !composedImage || printStatus === "printing" ? "not-allowed" : "pointer",
+              opacity: !composedImage || printStatus === "printing" ? 0.6 : 1,
+              transition: "all 0.3s ease",
+            }}
+          >
+            พิมพ์รูปเพิ่ม / Print again
+          </button>
+        )}
       </div>
 
       {showReprintModal && (
