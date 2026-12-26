@@ -61,8 +61,12 @@ pub fn run_or_supervise() {
     let lock = match open_exclusive(&dir().join("supervisor.lock")) {
         Ok(lock) => lock,
         // ERROR_SHARING_VIOLATION: มี supervisor อีกตัวถืออยู่ (เปิดซ้ำ, ทั้ง Startup และกดเอง)
-        // ตัวนั้นดูแลแอปอยู่แล้ว
-        Err(e) if e.raw_os_error() == Some(32) => std::process::exit(0),
+        // ตัวนั้นดูแลแอปอยู่แล้ว: แค่ดึงหน้าต่างของแอปที่รันอยู่ขึ้นมา
+        Err(e) if e.raw_os_error() == Some(32) => {
+            let shown = crate::window_guard::ask_running_app_to_show();
+            note(&format!("opened again: {}", if shown { "asked the running app to show its window" } else { "no running app to show yet" }));
+            std::process::exit(0)
+        }
         Err(e) => {
             note(&format!("no supervisor (lock: {e}); running the app directly"));
             return;

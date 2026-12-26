@@ -13,6 +13,7 @@ mod shutdown;
 pub mod supervisor;
 mod sse;
 mod video;
+mod window_guard;
 
 /// สร้างชื่อไฟล์ log พร้อม timestamp เวลา startup
 /// เช่น "bonio-booth_2026-06-05_22-14-23"
@@ -537,6 +538,14 @@ pub fn run() {
             supervisor::note_startup();
             supervisor::start_watchdog();
 
+            // Bring the window back when it is minimized or covered, and when the app is opened
+            // again. Only the installed fullscreen app pulls itself back: a windowed test build
+            // runs on someone's own PC.
+            if supervisor::supervised() {
+                let fullscreen = app.config().app.windows.first().is_some_and(|w| w.fullscreen);
+                window_guard::start(app.get_webview_window("main").unwrap(), fullscreen);
+            }
+
             // Pick the video encoder (graphics card first) in the background
             encoder::detect_in_background();
 
@@ -692,6 +701,7 @@ pub fn run() {
             supervisor::supervisor_last_exit,
             supervisor::get_autostart,
             supervisor::set_autostart,
+            window_guard::set_customer_session,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

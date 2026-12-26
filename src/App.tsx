@@ -172,6 +172,7 @@ function App() {
 
   const [isOnHomePage, setIsOnHomePage] = useState(true);
   const isOnHomePageRef = useRef(true); // 🚨 Ref สำหรับใช้เช็คสถานะแบบเรียลไทม์ ป้องกันค่าไม่อัปเดต
+  const [onCustomerStep, setOnCustomerStep] = useState(false); // หน้าที่ลูกค้าทำรายการอยู่
   const [pendingPaperOut, setPendingPaperOut] = useState(false);
 
   const initRetryTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -204,10 +205,28 @@ function App() {
       .catch(() => {});
   }, [isVerified]);
 
+  // หน้าต่างถูกย่อหรือถูกบังแล้ว Rust ดึงกลับมา: เก็บไว้ใน error log ว่าเกิดบ่อยแค่ไหน อะไรบัง
+  useEffect(() => {
+    const unlisten = listen<string>("window-restored", ({ payload }) => {
+      logError("window_restored", payload, undefined, "warning");
+    });
+    return () => {
+      unlisten.then((fn) => fn());
+    };
+  }, []);
+
+  // หน้าต่างหลุดจากจอระหว่างลูกค้าทำรายการ → Rust ดึงกลับทันที ไม่รอให้เครื่องว่าง
+  // ตอน maintenance หรือยังไม่ยืนยันตู้ พนักงานอาจกำลังใช้ Windows อยู่ จึงไม่นับ
+  const customerSession = isVerified && onCustomerStep && !showMaintenance;
+  useEffect(() => {
+    invoke("set_customer_session", { active: customerSession }).catch(() => {});
+  }, [customerSession]);
+
   const handleRouteChange = useCallback((path: string) => {
     const isHome = path === "/";
     setIsOnHomePage(isHome);
     isOnHomePageRef.current = isHome;
+    setOnCustomerStep(!isHome && path !== "/out-of-paper");
   }, []);
 
   useEffect(() => {
